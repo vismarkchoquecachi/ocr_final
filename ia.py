@@ -42,6 +42,11 @@ ESFUERZOS = ("low", "medium", "high", "xhigh", "max")
 LIMITE_IMAGEN_ANTHROPIC = 3_700_000
 LIMITE_IMAGEN_GENERAL = 15_000_000
 
+# limite real de la api de anthropic por imagen, una imagen mas pesada es rechazada
+LIMITE_API_ANTHROPIC = 5_242_880
+
+TIPOS_IMAGEN = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
+
 # codigos http que indican un problema pasajero, se vuelve a intentar
 CODIGOS_REINTENTO = (408, 409, 425, 429, 500, 502, 503, 504, 529)
 
@@ -148,6 +153,20 @@ def preparar_imagen(ruta, limite):
         pixmap.shrink(1)
 
 
+def leer_imagen_original(ruta, limite):
+    # devuelve los bytes del archivo tal cual y su tipo, sin convertir ni bajar la resolucion
+    # si pesa mas que el limite de la api se avisa, porque la api la rechazaria
+    datos = ruta.read_bytes()
+
+    if len(datos) > limite:
+        raise ErrorIA(
+            f"La imagen {ruta.name} pesa {len(datos) / 1_048_576:.1f} MB y la API acepta como maximo "
+            f"{limite / 1_048_576:.1f} MB. Active ia_reducir_imagenes=true en .env para reducirla al enviarla."
+        )
+
+    return datos, TIPOS_IMAGEN.get(ruta.suffix.lower(), "image/png")
+
+
 def extraer_json(texto):
     # busca el primer objeto json dentro del texto, la ia a veces agrega texto alrededor
     if texto is None:
@@ -180,7 +199,10 @@ class ExtractorIA:
         instrucciones="",
         solicitud="",
         esfuerzo="",
+        reducir_imagenes=True,
     ):
+        self.reducir_imagenes = reducir_imagenes
+
         if proveedor not in ("openai", "anthropic", "gemini", "compatible"):
             raise ValueError(f"Proveedor no soportado: {proveedor}")
 
@@ -221,7 +243,12 @@ class ExtractorIA:
 
         imagenes = []
         for numero, ruta_imagen in paginas:
-            imagen, tipo = preparar_imagen(ruta_imagen, limite)
+            if self.reducir_imagenes:
+                imagen, tipo = preparar_imagen(ruta_imagen, limite)
+            else:
+                # las imagenes ya estan listas, se envian los bytes originales sin tocar
+                limite_api = LIMITE_API_ANTHROPIC if self.proveedor == "anthropic" else LIMITE_IMAGEN_GENERAL
+                imagen, tipo = leer_imagen_original(ruta_imagen, limite_api)
             imagenes.append((numero, base64.b64encode(imagen).decode("ascii"), tipo))
 
         # paso 2, enviarlas al proveedor que corresponde

@@ -42,6 +42,7 @@ class Configuracion:
         sql_clave="",
         sql_tabla="dbo.SeguimientoOCR",
         modo="facturas",
+        reducir_imagenes=False,
         entrada=None,
         salida=None,
         dpi=300,
@@ -85,6 +86,7 @@ class Configuracion:
         self.sql_clave = sql_clave
         self.sql_tabla = sql_tabla
         self.modo = modo
+        self.reducir_imagenes = reducir_imagenes
 
         # carpetas
         self.entrada = entrada
@@ -333,6 +335,7 @@ def cargar():
         sql_clave=sql_clave,
         sql_tabla=leer_texto("sql_tabla", "dbo.SeguimientoOCR"),
         modo=modo,
+        reducir_imagenes=leer_booleano("ia_reducir_imagenes", False),
         entrada=leer_ruta("carpeta_pdf", "pdfs"),
         salida=leer_ruta("carpeta_salida", "salida"),
         dpi=leer_entero("imagen_dpi", 200, 72, 450),

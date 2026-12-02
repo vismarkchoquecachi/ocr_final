@@ -274,6 +274,7 @@ def ejecutar(configuracion, codigo_pedido="", rehacer=False, informar=print):
         instrucciones=configuracion.instrucciones,
         solicitud=configuracion.solicitud,
         esfuerzo=configuracion.esfuerzo,
+        reducir_imagenes=configuracion.reducir_imagenes,
     )
 
     # paso 4, enviar un codigo por llamada, varios codigos a la vez segun ia_concurrencia
