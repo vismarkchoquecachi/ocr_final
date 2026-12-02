@@ -1,4 +1,5 @@
-# envia cada imagen a la ia y devuelve los datos que extrajo
+# envia a la ia todas las paginas de un pdf en una sola llamada y devuelve los datos que extrajo
+# cada imagen va precedida por su numero de pagina, el prompt va una sola vez
 # funciona con gemini, openai, anthropic y servicios compatibles con openai
 import base64
 import json
@@ -14,9 +15,10 @@ import pymupdf
 # titulo de los formularios que se excluyen sin llamar a la ia
 PATRON_EXCLUIDO = re.compile(r"orden(es)? de transferencias? al exterior|\(ote\)")
 
-# campos que la ia debe devolver siempre
-CAMPOS = (
-    "DocumentoExcluido",
+# campos que la ia devuelve por cada documento de pago que encuentra en el pdf
+# Paginas son los numeros de pagina donde esta ese documento
+CAMPOS_DOCUMENTO = (
+    "Paginas",
     "NombreOrdenante",
     "FechaTransferencia",
     "INVOICE",
@@ -48,21 +50,40 @@ CODIGOS_FATALES = (401, 403, 404)
 
 
 def crear_esquema():
-    # describe el json que debe devolver la ia, tipo de cada campo y que todos son obligatorios
+    # describe el json que debe devolver la ia, todos los campos son obligatorios
+    # Documentos: un elemento por documento de pago, puede ocupar varias paginas
+    # PaginasExcluidas: las paginas sin documento de pago, con su motivo
     propiedades = {}
 
-    for campo in CAMPOS:
-        if campo == "DocumentoExcluido":
-            propiedades[campo] = {"type": "boolean"}
+    for campo in CAMPOS_DOCUMENTO:
+        if campo == "Paginas":
+            propiedades[campo] = {"type": "array", "items": {"type": "integer"}}
         elif campo == "Total":
             propiedades[campo] = {"anyOf": [{"type": "number"}, {"type": "null"}]}
         else:
             propiedades[campo] = {"anyOf": [{"type": "string"}, {"type": "null"}]}
 
-    return {
+    documento = {
         "type": "object",
         "properties": propiedades,
-        "required": list(CAMPOS),
+        "required": list(CAMPOS_DOCUMENTO),
+        "additionalProperties": False,
+    }
+
+    excluida = {
+        "type": "object",
+        "properties": {"Pagina": {"type": "integer"}, "Motivo": {"type": "string"}},
+        "required": ["Pagina", "Motivo"],
+        "additionalProperties": False,
+    }
+
+    return {
+        "type": "object",
+        "properties": {
+            "Documentos": {"type": "array", "items": documento},
+            "PaginasExcluidas": {"type": "array", "items": excluida},
+        },
+        "required": ["Documentos", "PaginasExcluidas"],
         "additionalProperties": False,
     }
 
@@ -190,23 +211,26 @@ class ExtractorIA:
         # nombre que se muestra en los mensajes, por ejemplo gemini/gemini-3-flash-preview
         return f"{self.proveedor}/{self.modelo}"
 
-    def extraer(self, ruta_imagen):
-        # paso 1, preparar la imagen
+    def extraer(self, paginas):
+        # envia en una sola llamada todas las paginas recibidas, una lista de pares numero de pagina y ruta de la imagen
+        # paso 1, preparar las imagenes
         if self.proveedor == "anthropic":
             limite = LIMITE_IMAGEN_ANTHROPIC
         else:
             limite = LIMITE_IMAGEN_GENERAL
 
-        imagen, tipo = preparar_imagen(ruta_imagen, limite)
-        imagen64 = base64.b64encode(imagen).decode("ascii")
+        imagenes = []
+        for numero, ruta_imagen in paginas:
+            imagen, tipo = preparar_imagen(ruta_imagen, limite)
+            imagenes.append((numero, base64.b64encode(imagen).decode("ascii"), tipo))
 
-        # paso 2, enviarla al proveedor que corresponde
+        # paso 2, enviarlas al proveedor que corresponde
         if self.proveedor == "anthropic":
-            crudo = self.llamar_anthropic(imagen64, tipo)
+            crudo = self.llamar_anthropic(imagenes)
         elif self.proveedor == "gemini":
-            crudo = self.llamar_gemini(imagen64, tipo)
+            crudo = self.llamar_gemini(imagenes)
         else:
-            crudo = self.llamar_openai(imagen64, tipo)
+            crudo = self.llamar_openai(imagenes)
 
         # paso 3, sacar los datos de la respuesta
         try:
@@ -220,7 +244,7 @@ class ExtractorIA:
 
         return datos, crudo
 
-    def llamar_openai(self, imagen64, tipo):
+    def llamar_openai(self, imagenes):
         # formato de openai, tambien lo usan ollama, openrouter, groq, deepseek y azure
         encabezados = {}
         if self.api_key != "":
@@ -230,13 +254,14 @@ class ExtractorIA:
 
         mensaje_sistema = {"role": "system", "content": self.instrucciones}
 
-        mensaje_usuario = {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": self.solicitud},
-                {"type": "image_url", "image_url": {"url": f"data:{tipo};base64,{imagen64}", "detail": "high"}},
-            ],
-        }
+        # cada imagen va precedida por su numero de pagina y la solicitud va al final
+        contenido = []
+        for numero, imagen64, tipo in imagenes:
+            contenido.append({"type": "text", "text": f"Página {numero}"})
+            contenido.append({"type": "image_url", "image_url": {"url": f"data:{tipo};base64,{imagen64}", "detail": "high"}})
+        contenido.append({"type": "text", "text": self.solicitud})
+
+        mensaje_usuario = {"role": "user", "content": contenido}
 
         cuerpo = {
             "model": self.modelo,
@@ -258,18 +283,19 @@ class ExtractorIA:
                 return self.enviar(url, encabezados, cuerpo)
             raise
 
-    def llamar_anthropic(self, imagen64, tipo):
+    def llamar_anthropic(self, imagenes):
         # formato de anthropic, la respuesta se pide en json con el esquema
         # no se usa una herramienta obligatoria porque los modelos actuales la rechazan con error 400
         encabezados = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
 
-        mensaje_usuario = {
-            "role": "user",
-            "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": tipo, "data": imagen64}},
-                {"type": "text", "text": self.solicitud},
-            ],
-        }
+        # cada imagen va precedida por su numero de pagina y la solicitud va al final
+        contenido = []
+        for numero, imagen64, tipo in imagenes:
+            contenido.append({"type": "text", "text": f"Página {numero}"})
+            contenido.append({"type": "image", "source": {"type": "base64", "media_type": tipo, "data": imagen64}})
+        contenido.append({"type": "text", "text": self.solicitud})
+
+        mensaje_usuario = {"role": "user", "content": contenido}
 
         # formato de la respuesta y esfuerzo, si el esfuerzo queda vacio se usa el del modelo
         opciones_salida = {"format": {"type": "json_schema", "schema": ESQUEMA}}
@@ -332,17 +358,18 @@ class ExtractorIA:
 
             return self.tokens_prompt
 
-    def llamar_gemini(self, imagen64, tipo):
+    def llamar_gemini(self, imagenes):
         # formato de gemini, la respuesta se pide en json con el esquema
         encabezados = {"x-goog-api-key": self.api_key}
 
-        mensaje_usuario = {
-            "role": "user",
-            "parts": [
-                {"text": self.solicitud},
-                {"inline_data": {"mime_type": tipo, "data": imagen64}},
-            ],
-        }
+        # cada imagen va precedida por su numero de pagina y la solicitud va al final
+        partes = []
+        for numero, imagen64, tipo in imagenes:
+            partes.append({"text": f"Página {numero}"})
+            partes.append({"inline_data": {"mime_type": tipo, "data": imagen64}})
+        partes.append({"text": self.solicitud})
+
+        mensaje_usuario = {"role": "user", "parts": partes}
 
         cuerpo = {
             "systemInstruction": {"parts": [{"text": self.instrucciones}]},

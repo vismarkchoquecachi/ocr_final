@@ -8,7 +8,7 @@ import threading
 import time
 import unicodedata
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from datetime import date, datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
@@ -55,6 +55,14 @@ TOTAL_MAXIMO = Decimal("9999999999999999.99")
 
 # limite de tamano de imagen, en bloques de 32 pixeles
 MAXIMO_PARCHES = 20_000
+
+# peso maximo de las imagenes de un solo envio a la ia, la api acepta hasta 32 mb por llamada
+# las imagenes van en base64, que pesa un tercio mas, por eso se deja margen
+LIMITE_BYTES_ENVIO = 20_000_000
+
+# largo maximo del nombre del pdf en carpetas y archivos de salida
+# la ruta se repite en la salida y windows no acepta rutas de mas de 260 caracteres
+LARGO_NOMBRE = 60
 
 # caracteres que no se pueden usar en nombres de archivo de windows
 CARACTERES_INVALIDOS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -340,12 +348,12 @@ def crear_registro_error(origen, pagina, error, auditoria):
     )
 
 
-def nombre_seguro(valor):
-    # quita del nombre los caracteres que windows no permite
+def nombre_seguro(valor, maximo=LARGO_NOMBRE):
+    # quita del nombre los caracteres que windows no permite y lo acorta
     texto = CARACTERES_INVALIDOS.sub("_", valor)
     texto = re.sub(r"\s+", "_", texto)
     texto = texto.strip(" ._")
-    texto = texto[:120]
+    texto = texto[:maximo].strip(" ._")
 
     if texto == "":
         return "documento"
@@ -489,19 +497,25 @@ def crear_imagen(pagina, ruta_imagen, dpi, recorte):
     }
 
 
-def nombres_unicos(archivos):
-    # nombre que llevan los archivos de cada pdf, si dos pdf se llaman igual se agrega una marca de su ruta
-    cantidad = Counter(nombre_seguro(ruta.stem).lower() for ruta in archivos)
-    nombres = {}
+def destinos_pdf(archivos, entrada, salida):
+    # carpeta de salida y nombre de cada pdf
+    # la salida repite la ruta del pdf dentro de la entrada, por ejemplo
+    # entrada/2026-10/2026-10-09/TRE00726053874/OTE.pdf -> salida/2026-10/2026-10-09/TRE00726053874/OTE/
+    # si en una misma carpeta dos pdf quedan con el mismo nombre se agrega una marca de su ruta
+    base = entrada.resolve()
+    cantidad = Counter((ruta.parent, nombre_seguro(ruta.stem).lower()) for ruta in archivos)
+    destinos = {}
 
     for ruta in archivos:
         nombre = nombre_seguro(ruta.stem)
-        if cantidad[nombre.lower()] > 1:
+        if cantidad[(ruta.parent, nombre.lower())] > 1:
             marca = hashlib.sha256(str(ruta.resolve()).lower().encode()).hexdigest()[:8]
             nombre = f"{nombre}_{marca}"
-        nombres[ruta] = nombre
 
-    return nombres
+        relativa = ruta.resolve().parent.relative_to(base)
+        destinos[ruta] = (salida / relativa / nombre, nombre)
+
+    return destinos
 
 
 def primer_valor(datos, *claves):
@@ -557,6 +571,88 @@ def metricas_uso(respuesta, tokens_prompt=None):
         "tokens_total": total,
         "uso_proveedor": uso,
     }
+
+
+def dividir_en_lotes(paginas, maximo_paginas, maximo_bytes):
+    # reparte las paginas de un pdf en envios, normalmente todas van en uno solo
+    # se corta si se pasa del maximo de paginas o del peso total de las imagenes
+    # cada pagina es un trio numero, ruta de la imagen e informacion de la imagen
+    lotes = []
+    actual = []
+    peso = 0
+
+    for pagina in paginas:
+        tamano = pagina[2].get("bytes", 0)
+        if len(actual) > 0 and (len(actual) >= maximo_paginas or peso + tamano > maximo_bytes):
+            lotes.append(actual)
+            actual = []
+            peso = 0
+        actual.append(pagina)
+        peso = peso + tamano
+
+    if len(actual) > 0:
+        lotes.append(actual)
+
+    return lotes
+
+
+def separar_respuesta(datos, enviadas):
+    # reparte la respuesta de la ia en documentos de pago y paginas excluidas
+    # enviadas son los numeros de las paginas que se mandaron en esa llamada
+    # devuelve documentos como trios primera pagina, paginas y campos, excluidas como pares pagina y motivo, y avisos
+    enviadas = set(enviadas)
+    documentos = []
+    primeras = set()
+    usadas = set()
+    avisos = []
+
+    for documento in datos.get("Documentos") or []:
+        if not isinstance(documento, dict):
+            continue
+
+        # solo cuentan las paginas que de verdad se enviaron
+        paginas = set()
+        for numero in documento.get("Paginas") or []:
+            if isinstance(numero, int) and not isinstance(numero, bool) and numero in enviadas:
+                paginas.add(numero)
+        paginas = sorted(paginas)
+
+        if len(paginas) == 0:
+            avisos.append("la IA devolvió un documento sin páginas válidas, no se guarda")
+            continue
+
+        # cada documento se guarda con su primera pagina libre, dos documentos no pueden usar la misma
+        primera = None
+        for numero in paginas:
+            if numero not in primeras:
+                primera = numero
+                break
+
+        if primera is None:
+            avisos.append(f"la IA devolvió dos documentos en las mismas páginas {paginas}, se guarda solo el primero")
+            continue
+
+        campos = dict(documento)
+        if primera != paginas[0]:
+            nota = f"Comparte la página {paginas[0]} con otro documento."
+            campos["MotivoRevision"] = " ".join(filter(None, [campos.get("MotivoRevision"), nota]))
+
+        primeras.add(primera)
+        usadas.update(paginas)
+        documentos.append((primera, paginas, campos))
+
+    # motivo de cada pagina sin documento, si la ia no la menciono se pone uno generico
+    motivos = {}
+    for excluida in datos.get("PaginasExcluidas") or []:
+        if isinstance(excluida, dict) and isinstance(excluida.get("Pagina"), int):
+            motivo = " ".join(str(excluida.get("Motivo") or "").split())[:300]
+            motivos.setdefault(excluida["Pagina"], motivo)
+
+    excluidas = []
+    for numero in sorted(enviadas - usadas):
+        excluidas.append((numero, motivos.get(numero) or "sin documento de pago según la IA"))
+
+    return documentos, excluidas, avisos
 
 
 def escribir_json(ruta, contenido):
@@ -720,16 +816,21 @@ class Proceso:
         # ajustes del recorte de margenes, none si esta apagado
         self.recorte = None
 
-        # carpeta de las imagenes listas para la ia y carpeta de sus respuestas, una por imagen
-        self.carpeta_imagenes = salida / "imagenes"
-        self.carpeta_respuestas = salida / "respuestas_ia"
+        # nombre de las carpetas que se crean dentro de la carpeta de cada pdf
+        # una con las imagenes listas para la ia y otra con sus respuestas, una por imagen
+        self.carpeta_imagenes = "imagenes"
+        self.carpeta_respuestas = "respuestas_ia"
+
+        # paginas de un pdf que van juntas en una sola llamada a la ia
+        self.paginas_por_envio = 20
 
     def anotar_error(self, datos):
         datos["fechaUTC"] = ahora_utc()
         agregar_linea(self.ruta_errores, datos)
 
-    def guardar(self, registro, ruta_imagen):
-        # guarda una pagina, primero en archivos locales y despues en el repositorio
+    def guardar(self, registro):
+        # guarda un registro, primero en archivos locales y despues en el repositorio
+        # devuelve el estado con que quedo en el indice, ok, revisar o error
         datos = registro.como_json()
         datos["ProcesadoUTC"] = ahora_utc()
 
@@ -751,7 +852,7 @@ class Proceso:
                 "error": f"{type(error).__name__}: {error}",
             })
             self.informar(f"  Página {registro.NumPagina}: error al guardar: {error}")
-            return
+            return "error"
 
         # contadores y mensaje
         self.resumen.guardadas = self.resumen.guardadas + 1
@@ -770,10 +871,17 @@ class Proceso:
         # el indice recuerda como termino la pagina
         self.indice.marcar(huella, registro.NumPagina, estado.lower(), registro.ArchivoOrigen)
 
-        mensaje = f"  Página {registro.NumPagina}: {estado}"
+        paginas = registro.JsonCrudo.get("paginas") or [registro.NumPagina]
+        if len(paginas) > 1:
+            lista = ", ".join(str(numero) for numero in paginas)
+            mensaje = f"  Páginas {lista}: {estado}"
+        else:
+            mensaje = f"  Página {registro.NumPagina}: {estado}"
         if registro.Revisar:
             mensaje = mensaje + f" - {registro.MotivoRevision}"
         self.informar(mensaje)
+
+        return estado.lower()
 
     def excluir(self, origen, pagina, hash_archivo, motivo, detectado_por, consumo=None):
         # anota una pagina excluida, no se guardan sus datos
@@ -782,23 +890,30 @@ class Proceso:
         self.resumen.excluidas = self.resumen.excluidas + 1
         self.informar(f"  Página {pagina}: EXCLUIDA, no se guardan datos ({motivo})")
 
-    def guardar_respuesta(self, origen, pagina, ruta_imagen, auditoria, info_imagen, datos, respuesta, segundos, error):
-        # deja la respuesta de la ia y sus metricas en un json por imagen, otro programa lo pasa a sql server
+    def guardar_respuesta(self, origen, auditoria, lote, ruta_respuesta, datos, respuesta, segundos, error):
+        # deja la respuesta de la ia y sus metricas en un json por envio, otro programa lo pasa a sql server
+        # normalmente hay un envio por pdf con todas sus paginas
         if error is not None:
             estado = "error"
-        elif datos.get("DocumentoExcluido") is True or datos.get("DocumentoExcluido") == "true":
+        elif len(datos.get("Documentos") or []) == 0:
             estado = "excluida"
         else:
             estado = "extraida"
 
-        # anthropic no separa prompt e imagen, el extractor cuenta el prompt una vez para restarlo
+        # anthropic no separa prompt e imagenes, el extractor cuenta el prompt una vez para restarlo
         tokens_prompt = None
         if respuesta is not None and hasattr(self.extractor, "contar_tokens_prompt"):
             tokens_prompt = self.extractor.contar_tokens_prompt()
 
         metricas = metricas_uso(respuesta, tokens_prompt)
         metricas["segundos"] = round(segundos, 2)
-        metricas["imagen"] = info_imagen
+
+        imagenes = []
+        for numero, ruta_imagen, info_imagen in lote:
+            imagen = {"pagina": numero, "archivo": ruta_imagen.name}
+            imagen.update(info_imagen)
+            imagenes.append(imagen)
+        metricas["imagenes"] = imagenes
 
         mensaje_error = None
         if error is not None:
@@ -807,8 +922,7 @@ class Proceso:
         contenido = {
             "archivo_origen": origen[:500],
             "archivo": os.path.basename(origen),
-            "pagina": pagina,
-            "imagen": ruta_imagen.name,
+            "paginas": [numero for numero, _, _ in lote],
             "huella_pdf": auditoria.get("_archivo_hash_sha256", ""),
             "modelo": auditoria.get("_modelo", ""),
             "fecha_utc": ahora_utc(),
@@ -819,57 +933,114 @@ class Proceso:
         }
 
         try:
-            escribir_json(self.carpeta_respuestas / ruta_imagen.with_suffix(".json").name, contenido)
+            ruta_respuesta.parent.mkdir(parents=True, exist_ok=True)
+            escribir_json(ruta_respuesta, contenido)
         except OSError as falla:
-            self.anotar_error({"ArchivoOrigen": origen, "NumPagina": pagina, "error": f"no se pudo escribir la respuesta: {falla}"})
-            self.informar(f"  Página {pagina}: no se pudo escribir el json de la respuesta: {falla}")
+            self.anotar_error({"ArchivoOrigen": origen, "error": f"no se pudo escribir la respuesta: {falla}"})
+            self.informar(f"  No se pudo escribir el json de la respuesta: {falla}")
 
-    def analizar(self, origen, pagina, ruta_imagen, auditoria, info_imagen):
-        # corre en un hilo aparte, envia la imagen a la ia
-        # devuelve un registro, o un par motivo y consumo si la ia dijo que la pagina se excluye
-
+    def analizar(self, origen, auditoria, lote, ruta_respuesta):
+        # corre en un hilo aparte, envia todas las paginas del lote a la ia en una sola llamada
+        # devuelve el par datos y respuesta, el error si fallo, o none si el proceso se estaba deteniendo
         if self.detener.is_set():
             return None
 
         inicio = time.monotonic()
+        paginas = [(numero, ruta_imagen) for numero, ruta_imagen, _ in lote]
 
         try:
-            datos, respuesta = self.extractor.extraer(ruta_imagen)
+            datos, respuesta = self.extractor.extraer(paginas)
 
         except ErrorIA as error:
             if error.fatal:
                 self.detener.set()
                 raise
             segundos = time.monotonic() - inicio
-            self.guardar_respuesta(origen, pagina, ruta_imagen, auditoria, info_imagen, None, error.respuesta, segundos, error)
-            return crear_registro_error(origen, pagina, error, auditoria)
+            self.guardar_respuesta(origen, auditoria, lote, ruta_respuesta, None, error.respuesta, segundos, error)
+            return error
 
         except Exception as error:
             segundos = time.monotonic() - inicio
-            self.guardar_respuesta(origen, pagina, ruta_imagen, auditoria, info_imagen, None, None, segundos, error)
-            return crear_registro_error(origen, pagina, error, auditoria)
+            self.guardar_respuesta(origen, auditoria, lote, ruta_respuesta, None, None, segundos, error)
+            return error
 
         segundos = time.monotonic() - inicio
-        self.guardar_respuesta(origen, pagina, ruta_imagen, auditoria, info_imagen, datos, respuesta, segundos, None)
+        self.guardar_respuesta(origen, auditoria, lote, ruta_respuesta, datos, respuesta, segundos, None)
+        return (datos, respuesta)
+
+    def recibir(self, tarea, contexto, ejecutor):
+        # toma el resultado de una llamada a la ia y lo guarda, si la clave o el modelo fallan se detiene todo
+        try:
+            resultado = tarea.result()
+        except ErrorIA as error:
+            ejecutor.shutdown(wait=False, cancel_futures=True)
+            raise ErrorIA(
+                f"La IA rechazó la solicitud. Revise la credencial y el modelo (ia_modelo) en .env. {error}",
+                error.respuesta,
+                error.codigo,
+            ) from error
+
+        self.registrar_lote(contexto, resultado)
+
+    def registrar_lote(self, contexto, resultado):
+        # guarda lo que devolvio la ia para las paginas de un envio
+        origen, hash_archivo, auditoria, lote, ruta_visible = contexto
+        numeros = [numero for numero, _, _ in lote]
+
+        # la llamada no se hizo porque el proceso se estaba deteniendo
+        if resultado is None:
+            return
+
+        self.informar(f"Respuesta de la IA para {ruta_visible}:")
+
+        # la llamada fallo, todas sus paginas quedan con error y se reintentan en la siguiente ejecucion
+        if isinstance(resultado, Exception):
+            for numero in numeros:
+                self.guardar(crear_registro_error(origen, numero, resultado, auditoria))
+            return
+
+        datos, respuesta = resultado
 
         try:
-            excluida = datos.get("DocumentoExcluido")
-
-            if excluida is True or excluida == "true":
-                motivo = " ".join(str(datos.get("MotivoRevision") or "").split())[:300]
-                if motivo == "":
-                    motivo = "sin documento de pago válido"
-                return (motivo, consumo_respuesta(respuesta))
-
-            return crear_registro(origen, pagina, datos, respuesta, auditoria)
-
+            documentos, excluidas, avisos = separar_respuesta(datos, numeros)
         except Exception as error:
-            return crear_registro_error(origen, pagina, error, auditoria)
+            for numero in numeros:
+                self.guardar(crear_registro_error(origen, numero, error, auditoria))
+            return
 
-    def procesar_pdf(self, ruta_pdf, nombre_pdf, indice, total_pdf, ejecutor, dpi, omitir_existentes):
-        # procesa todas las paginas de un pdf
+        for aviso in avisos:
+            self.anotar_error({"ArchivoOrigen": origen, "error": aviso})
+            self.informar(f"  Aviso: {aviso}")
+
+        # un registro por documento de pago, se guarda con su primera pagina
+        for primera, paginas, campos in documentos:
+            try:
+                registro = crear_registro(origen, primera, campos, respuesta, auditoria)
+                registro.JsonCrudo["paginas"] = paginas
+            except Exception as error:
+                registro = crear_registro_error(origen, primera, error, auditoria)
+
+            estado = self.guardar(registro)
+
+            # las demas paginas del documento quedan en el indice con el mismo estado
+            for numero in paginas:
+                if numero != primera:
+                    self.indice.marcar(hash_archivo, numero, estado, origen)
+
+        # las paginas sin documento de pago, las imagenes se conservan
+        for numero, motivo in excluidas:
+            self.excluir(origen, numero, hash_archivo, motivo, "IA")
+
+    def procesar_pdf(self, ruta_pdf, carpeta_pdf, nombre_pdf, indice, total_pdf, ejecutor, dpi, omitir_existentes):
+        # prepara las imagenes de un pdf y envia todas sus paginas a la ia en una sola llamada
+        # si son muchas paginas se envian en partes, devuelve las tareas enviadas con lo necesario para guardarlas
         origen = str(ruta_pdf.resolve())
-        self.informar(f"[{indice}/{total_pdf}] {ruta_pdf.name}")
+        # se muestra la ruta de año, mes, dia y codigo, el nombre del pdf solo se repite entre carpetas
+        try:
+            ruta_visible = carpeta_pdf.parent.relative_to(self.salida) / ruta_pdf.name
+        except ValueError:
+            ruta_visible = ruta_pdf.name
+        self.informar(f"[{indice}/{total_pdf}] {ruta_visible}")
 
         # huella del contenido y apertura del pdf
         try:
@@ -879,24 +1050,23 @@ class Proceso:
             self.resumen.errores = self.resumen.errores + 1
             self.informar(f"  No se pudo abrir: {error}")
             self.anotar_error({"ArchivoOrigen": origen, "error": str(error)})
-            return
+            return []
 
         auditoria = {"_archivo_hash_sha256": hash_archivo, "_modelo": self.extractor.nombre}
 
-        # todas las imagenes de todos los pdf van a la misma carpeta
-        carpeta = self.carpeta_imagenes
+        # las imagenes van a la carpeta del pdf, que repite su ruta de año, mes, dia y codigo
+        carpeta = carpeta_pdf / self.carpeta_imagenes
 
-        # paginas enviadas a la ia, cada una con su numero y su imagen
-        pendientes = {}
+        # paginas que se envian a la ia, cada una con su numero, su imagen y los datos de la imagen
+        para_enviar = []
 
         with documento:
             if documento.needs_pass or documento.page_count == 0:
                 self.resumen.errores = self.resumen.errores + 1
                 self.informar("  PDF protegido con contraseña o sin páginas.")
-                return
+                return []
 
             self.resumen.paginas = self.resumen.paginas + documento.page_count
-            carpeta.mkdir(parents=True, exist_ok=True)
 
             for numero in range(1, documento.page_count + 1):
                 if self.detener.is_set():
@@ -938,50 +1108,44 @@ class Proceso:
                         continue
 
                     # crea la imagen png de la pagina, el nombre es solo el del pdf y el numero de pagina
+                    # la carpeta se crea recien aqui, asi un pdf sin paginas para la ia no deja carpetas vacias
+                    carpeta.mkdir(parents=True, exist_ok=True)
                     ruta_imagen = carpeta / f"{nombre_pdf}_pagina_{numero}.png"
                     # se recortan los margenes en blanco para enviar menos pixeles
                     info_imagen = crear_imagen(pagina, ruta_imagen, dpi, self.recorte)
 
                 except Exception as error:
-                    self.guardar(crear_registro_error(origen, numero, error, auditoria), None)
+                    self.guardar(crear_registro_error(origen, numero, error, auditoria))
                     continue
 
-                # paso 4, se envia a la ia en un hilo aparte
-                self.resumen.analizadas = self.resumen.analizadas + 1
-                tarea = ejecutor.submit(self.analizar, origen, numero, ruta_imagen, auditoria, info_imagen)
-                pendientes[tarea] = (numero, ruta_imagen)
+                para_enviar.append((numero, ruta_imagen, info_imagen))
 
-        if len(pendientes) == 0:
+        if len(para_enviar) == 0:
             self.informar("  Sin páginas nuevas por analizar.")
+            return []
 
-        # espera las respuestas en el orden en que van llegando
-        for tarea in as_completed(pendientes):
-            numero = pendientes[tarea][0]
-            ruta_imagen = pendientes[tarea][1]
+        self.resumen.analizadas = self.resumen.analizadas + len(para_enviar)
 
-            try:
-                resultado = tarea.result()
-            except ErrorIA as error:
-                ejecutor.shutdown(wait=False, cancel_futures=True)
-                raise ErrorIA(
-                    f"La IA rechazó la solicitud. Revise la credencial y el modelo (ia_modelo) en .env. {error}",
-                    error.respuesta,
-                    error.codigo,
-                ) from error
+        # todas las paginas van juntas con un solo prompt, salvo que sean demasiadas o pesen mucho
+        lotes = dividir_en_lotes(para_enviar, self.paginas_por_envio, LIMITE_BYTES_ENVIO)
+        tareas = []
 
-            # la tarea no se envio porque el proceso se estaba deteniendo
-            if resultado is None:
-                continue
+        for parte, lote in enumerate(lotes, start=1):
+            nombre = nombre_pdf
+            detalle = ""
+            if len(lotes) > 1:
+                nombre = f"{nombre_pdf}_parte_{parte}"
+                detalle = f", parte {parte} de {len(lotes)}"
 
-            # la ia dijo que la pagina no tiene datos validos
-            if isinstance(resultado, tuple):
-                motivo = resultado[0]
-                consumo = resultado[1]
-                # la imagen se conserva, en la carpeta quedan todas las paginas que se enviaron
-                self.excluir(origen, numero, hash_archivo, motivo, "IA", consumo)
-                continue
+            # el json de la respuesta va en la carpeta del pdf, al lado de la carpeta de imagenes
+            ruta_respuesta = carpeta_pdf / self.carpeta_respuestas / f"{nombre}.json"
+            paginas_texto = ", ".join(str(numero) for numero, _, _ in lote)
+            self.informar(f"  Enviando a la IA en una sola llamada las páginas {paginas_texto}{detalle}")
 
-            self.guardar(resultado, ruta_imagen)
+            tarea = ejecutor.submit(self.analizar, origen, auditoria, lote, ruta_respuesta)
+            tareas.append((tarea, (origen, hash_archivo, auditoria, lote, ruta_visible)))
+
+        return tareas
 
 
 def procesar(
@@ -1000,6 +1164,7 @@ def procesar(
     recorte=None,
     carpeta_imagenes="imagenes",
     carpeta_respuestas="respuestas_ia",
+    paginas_por_envio=20,
 ):
     # punto de entrada del proceso, recorre todos los pdf de la carpeta
     salida.mkdir(parents=True, exist_ok=True)
@@ -1016,11 +1181,12 @@ def procesar(
     )
 
     proceso.recorte = recorte
-    proceso.carpeta_imagenes = salida / carpeta_imagenes
-    proceso.carpeta_respuestas = salida / carpeta_respuestas
-    proceso.carpeta_imagenes.mkdir(parents=True, exist_ok=True)
-    proceso.carpeta_respuestas.mkdir(parents=True, exist_ok=True)
+    proceso.carpeta_imagenes = carpeta_imagenes
+    proceso.carpeta_respuestas = carpeta_respuestas
+    proceso.paginas_por_envio = paginas_por_envio
 
+    # busca los pdf en todas las subcarpetas, por ejemplo año-mes/año-mes-dia/codigo
+    # solo se toman los pdf, los demas archivos de esas carpetas se ignoran
     archivos = buscar_pdfs(entrada)
     proceso.resumen.pdf = len(archivos)
 
@@ -1028,13 +1194,33 @@ def procesar(
         informar(f"No se encontraron PDF en {entrada}")
         return proceso.resumen
 
-    nombres = nombres_unicos(archivos)
+    destinos = destinos_pdf(archivos, entrada, salida)
 
-    # grupo de hilos, cada hilo espera la respuesta de una pagina
+    # llamadas enviadas a la ia que todavia no se guardaron, cada una con lo necesario para guardarla
+    pendientes = {}
+
+    # grupo de hilos, cada hilo espera la respuesta de un pdf, asi varios pdf se analizan a la vez
     with ThreadPoolExecutor(max_workers=concurrencia) as ejecutor:
         indice = 1
         for ruta_pdf in archivos:
-            proceso.procesar_pdf(ruta_pdf, nombres[ruta_pdf], indice, len(archivos), ejecutor, dpi, omitir_existentes)
+            if proceso.detener.is_set():
+                break
+
+            carpeta_pdf, nombre_pdf = destinos[ruta_pdf]
+            tareas = proceso.procesar_pdf(ruta_pdf, carpeta_pdf, nombre_pdf, indice, len(archivos), ejecutor, dpi, omitir_existentes)
+            for tarea, contexto in tareas:
+                pendientes[tarea] = contexto
             indice = indice + 1
+
+            # no se preparan mas pdf mientras haya muchas llamadas esperando
+            # asi un error de clave o de modelo se ve enseguida y no se crean imagenes de mas
+            while len(pendientes) >= concurrencia * 2:
+                listas, _ = wait(list(pendientes), return_when=FIRST_COMPLETED)
+                for tarea in listas:
+                    proceso.recibir(tarea, pendientes.pop(tarea), ejecutor)
+
+        # guarda las respuestas que faltan, en el orden en que van llegando
+        for tarea in as_completed(list(pendientes)):
+            proceso.recibir(tarea, pendientes.pop(tarea), ejecutor)
 
     return proceso.resumen

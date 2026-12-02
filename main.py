@@ -146,6 +146,7 @@ def ejecutar(configuracion, entrada, salida, omitir, informar=print):
             recorte=configuracion.recorte,
             carpeta_imagenes=configuracion.carpeta_imagenes,
             carpeta_respuestas=configuracion.carpeta_respuestas,
+            paginas_por_envio=configuracion.paginas_por_envio,
         )
         return resumen
 

@@ -55,6 +55,12 @@ class Configuracion:
         recorte=None,
         carpeta_imagenes="imagenes",
         carpeta_respuestas="respuestas_ia",
+        paginas_por_envio=20,
+        resultados=None,
+        carpeta_facturas="facturas",
+        archivo_facturas_csv="facturas_extraidas.csv",
+        archivo_facturas_json="extraccion.json",
+        archivo_facturas_errores="errores_facturas.jsonl",
     ):
         # credenciales y modelo de la ia
         self.proveedor = proveedor
@@ -95,6 +101,16 @@ class Configuracion:
         # carpetas dentro de la carpeta de salida
         self.carpeta_imagenes = carpeta_imagenes
         self.carpeta_respuestas = carpeta_respuestas
+
+        # paginas de un pdf que van juntas en una sola llamada a la ia
+        self.paginas_por_envio = paginas_por_envio
+
+        # carpeta resultados con las imagenes ya clasificadas, se leen solo las de facturas
+        self.resultados = resultados
+        self.carpeta_facturas = carpeta_facturas
+        self.archivo_facturas_csv = archivo_facturas_csv
+        self.archivo_facturas_json = archivo_facturas_json
+        self.archivo_facturas_errores = archivo_facturas_errores
 
         # prompt
         self.instrucciones = instrucciones
@@ -309,6 +325,7 @@ def cargar():
         recorte=leer_recorte(),
         carpeta_imagenes=leer_nombre_carpeta("carpeta_imagenes", "imagenes"),
         carpeta_respuestas=leer_nombre_carpeta("carpeta_respuestas", "respuestas_ia"),
+        paginas_por_envio=leer_entero("ia_paginas_por_envio", 20, 1, 50),
         concurrencia=leer_entero("ia_concurrencia", 4, 1, 16),
         omitir_existentes=leer_booleano("omitir_existentes", True),
         archivo_csv=archivo_csv,
@@ -321,6 +338,11 @@ def cargar():
         instrucciones=instrucciones,
         solicitud=solicitud,
         esfuerzo=leer_texto("ia_esfuerzo").lower(),
+        resultados=leer_ruta("carpeta_resultados", "resultados"),
+        carpeta_facturas=leer_nombre_carpeta("carpeta_facturas", "facturas"),
+        archivo_facturas_csv=leer_nombre_archivo("archivo_facturas_csv", "facturas_extraidas.csv"),
+        archivo_facturas_json=leer_nombre_archivo("archivo_facturas_json", "extraccion.json"),
+        archivo_facturas_errores=leer_nombre_archivo("archivo_facturas_errores", "errores_facturas.jsonl"),
     )
 
 

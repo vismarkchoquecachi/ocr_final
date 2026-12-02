@@ -1,6 +1,6 @@
 # OCR de comprobantes de transferencia
 
-Lee los PDF de la carpeta `pdfs`, envía cada página a un modelo de IA con visión y guarda por página:
+Lee los PDF de la carpeta `pdfs` y de todas sus subcarpetas (`año-mes/año-mes-día/código`), envía a un modelo de IA con visión todas las páginas de cada PDF en una sola llamada y guarda por cada documento de pago que encuentra:
 
 | Campo | Formato |
 |---|---|
@@ -27,8 +27,8 @@ Está configurado para Claude Haiku 5.5 (`ia_proveedor=anthropic`, `ia_modelo=cl
 
 Después:
 
-1. Copie los PDF en la carpeta `pdfs`.
-2. Ejecute `python main.py`: crea las imágenes en `salida\imagenes`, las envía a Claude y deja una respuesta por imagen en `salida\respuestas_ia` y el CSV.
+1. Copie las carpetas con los PDF en `pdfs` (o indique otra carpeta en `carpeta_pdf`), con la estructura `año-mes\año-mes-día\código\`, por ejemplo `pdfs\2026-10\2026-10-09\TRE00726053874\OTE.pdf`. Se buscan los PDF en todas las subcarpetas, no hace falta que estén todos los días, y los demás archivos se ignoran.
+2. Ejecute `python main.py`: por cada PDF crea en la salida una carpeta con la misma ruta y el nombre del PDF, guarda ahí las imágenes recortadas, las envía a Claude todas juntas en una sola llamada con un solo prompt y deja un JSON con la respuesta, además del CSV.
 3. Ejecute `python cargar_sql.py`: pasa las respuestas a SQL Server.
 4. Abra el CSV en Excel o consulte la tabla en SQL Server.
 
@@ -132,9 +132,10 @@ Todo lo que se puede cambiar está en `.env`: credenciales, carpetas, nombres de
 | `imagen_dpi` | Calidad de la imagen, entre 72 y 450 | `200` |
 | `recorte_activo` | `true` recorta los márgenes en blanco antes de enviar la imagen | `true` |
 | `recorte_diferencia`, `recorte_minimo_pixeles`, `recorte_margen_porcentaje`, `recorte_dpi_deteccion` | Sensibilidad del recorte y margen de seguridad | `40`, `2`, `2`, `50` |
-| `carpeta_imagenes` | Carpeta, dentro de la salida, con las imágenes listas para la IA | `imagenes` |
-| `carpeta_respuestas` | Carpeta, dentro de la salida, con un JSON de respuesta por imagen | `respuestas_ia` |
-| `ia_concurrencia` | Páginas enviadas a la vez, entre 1 y 16 | `4` |
+| `carpeta_imagenes` | Carpeta, dentro de la carpeta de cada PDF en la salida, con las imágenes que se envían a la IA | `imagenes` |
+| `carpeta_respuestas` | Carpeta, dentro de la carpeta de cada PDF en la salida, con el JSON de la respuesta de la IA | `respuestas_ia` |
+| `ia_paginas_por_envio` | Máximo de páginas de un PDF en una sola llamada, entre 1 y 50; un PDF más largo se envía en partes | `20` |
+| `ia_concurrencia` | Llamadas a la IA al mismo tiempo (cada una es un PDF), entre 1 y 16 | `4` |
 | `ia_tiempo_espera` | Segundos de espera por respuesta, entre 10 y 600 | `120` |
 | `ia_reintentos` | Reintentos si la IA falla, entre 0 y 10 | `5` |
 | `omitir_existentes` | `true` para no reenviar páginas ya procesadas | `true` |
@@ -161,10 +162,23 @@ Si la página tiene además una proforma, factura o comprobante, se extraen solo
 | `salida\excluidos.jsonl` | Páginas excluidas y su motivo |
 | `salida\indice.json` | Qué páginas ya se procesaron, por huella del PDF |
 | `salida\errores.jsonl` | PDF que no se pudieron abrir y fallos al guardar |
-| `salida\imagenes\` | PNG recortado de cada página enviada a la IA, `<pdf>_pagina_<n>.png` |
-| `salida\respuestas_ia\` | Un JSON por imagen, `<pdf>_pagina_<n>.json`, con la respuesta de la IA y sus métricas (tokens, segundos, tamaño de la imagen) |
+| `salida\<año-mes>\<año-mes-día>\<código>\<pdf>\imagenes\` | PNG recortado de cada página enviada a la IA, `<pdf>_pagina_<n>.png` |
+| `salida\<año-mes>\<año-mes-día>\<código>\<pdf>\respuestas_ia\` | Un JSON por llamada, `<pdf>.json` (o `<pdf>_parte_<n>.json` si el PDF se envió en partes), con la respuesta de la IA y sus métricas |
 
-Cada JSON de `respuestas_ia` tiene `estado` (`extraida`, `excluida` o `error`), `respuesta` (las ocho claves que pide el esquema), `error` y `metricas`. Si dos PDF de distintas carpetas se llaman igual, a sus archivos se les agrega una marca de 8 caracteres para que no se pisen.
+La salida repite la ruta de cada PDF dentro de `carpeta_pdf`. Por ejemplo, `pdfs\2026-10\2026-10-09\TRE00726053874\OTE.pdf` deja sus archivos en `salida\2026-10\2026-10-09\TRE00726053874\OTE\`. Solo se crea la carpeta de un PDF si alguna de sus páginas se envía a la IA.
+
+## Cómo se envía cada PDF a la IA
+
+Todas las páginas de un PDF van en una sola llamada: cada imagen precedida por su número ("Página 1", "Página 2"...) y el prompt una sola vez. Las páginas en blanco o con un formulario OTE con texto se descartan antes, sin llamar a la IA. Si el PDF tiene más páginas que `ia_paginas_por_envio`, o sus imágenes pesan más de 20 MB, se envía en partes.
+
+La IA devuelve dos listas:
+
+- `Documentos`: un elemento por documento de pago, con `Paginas` (las páginas donde está) y los campos. Un documento puede ocupar varias páginas, y un PDF puede tener varios documentos.
+- `PaginasExcluidas`: las páginas sin documento de pago, con su motivo.
+
+Cada documento es una fila en el CSV y en SQL Server; `NumPagina` es su primera página. Las páginas en `JsonCrudo` indican todas las que ocupa.
+
+Cada JSON de `respuestas_ia` tiene `paginas` (las enviadas), `estado` (`extraida`, `excluida` o `error`), `respuesta` (las dos listas), `error` y `metricas` (tokens del prompt, de las imágenes, de entrada y de salida, segundos y datos de cada imagen). El nombre del PDF se acorta a 60 caracteres en la salida, porque Windows no acepta rutas de más de 260. Si en una misma carpeta dos PDF quedan con el mismo nombre, se les agrega una marca de 8 caracteres para que no se pisen.
 
 ## Cómo decide si una página se envía a la IA
 
@@ -196,3 +210,27 @@ Cada PDF se identifica por su huella (hash SHA-256 de su contenido completo), no
 | `requirements.txt` | Paquetes de Python que se instalan una sola vez |
 
 Requisitos: Windows, Python 3.11+, internet y, para SQL Server, Microsoft ODBC Driver 17 o 18.
+
+## Leer las facturas ya clasificadas con Claude
+
+`leer_facturas.py` lee la carpeta de resultados y envia a la API de Claude, por cada codigo, todas las imagenes de su carpeta `facturas` juntas en una sola llamada, junto con el prompt del `.env`. La carpeta `otros` no se lee.
+
+```
+resultados/
+└── 2026-10/
+    └── 2026-10-09/
+        └── TRE00726053903/
+            ├── facturas/   <- se envian todas juntas, en orden de pagina
+            └── otros/      <- no se envia
+```
+
+El numero de pagina sale del nombre de la imagen (`TRE00726053903_004.png` es la pagina 4).
+
+```
+python leer_facturas.py                          # todos los codigos pendientes
+python leer_facturas.py --codigo TRE00726053903  # solo un codigo
+python leer_facturas.py --rehacer                # vuelve a enviar los que ya tienen respuesta
+python leer_facturas.py --resultados D:\ruta\resultados
+```
+
+Salida: `extraccion.json` dentro de la carpeta de cada codigo, y `facturas_extraidas.csv` con todos los documentos en la carpeta de resultados. Los errores van a `errores_facturas.jsonl`. Las rutas, nombres y el modelo se cambian en `.env` (`carpeta_resultados`, `carpeta_facturas`, `ia_modelo`, `ia_paginas_por_envio`).

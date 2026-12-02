@@ -1,48 +1,57 @@
-# lee los json de la carpeta de respuestas de la ia y guarda sus campos en sql server
-# no llama a la ia, solo lee lo que main.py dejo en carpeta_respuestas
+# lee los json de respuestas de la ia y guarda sus campos en sql server
+# no llama a la ia, solo lee lo que main.py dejo en las carpetas respuestas_ia de cada pdf
+# las busca en todas las subcarpetas de la salida, por ejemplo año-mes/año-mes-dia/codigo/pdf/respuestas_ia
 # python cargar_sql.py --prueba muestra lo que se insertaria sin insertar nada
-# python cargar_sql.py inserta las paginas que todavia no estan en la tabla
-# --carpeta ruta lee otra carpeta de respuestas
+# python cargar_sql.py inserta los documentos que todavia no estan en la tabla
+# --carpeta ruta busca las respuestas en otra carpeta y sus subcarpetas
 import argparse
 import json
 import sys
 from pathlib import Path
 
 import config
-from procesamiento import crear_registro
+from procesamiento import crear_registro, separar_respuesta
 from sql import RepositorioSql
 
 
 def leer_respuesta(ruta):
-    # devuelve el registro listo para sql server y none, o none y el motivo por el que no se carga
+    # cada json es una llamada a la ia con las paginas de un pdf, puede traer varios documentos de pago
+    # devuelve la lista de registros listos para sql server y none, o una lista vacia y el motivo
     # utf-8-sig lee igual los archivos guardados con bom, por ejemplo desde el bloc de notas
     contenido = json.loads(ruta.read_text(encoding="utf-8-sig"))
     estado = contenido.get("estado")
 
     if estado == "error":
-        return None, "la IA no devolvió datos: " + str(contenido.get("error") or "sin detalle")
-
-    if estado == "excluida":
-        return None, "excluida"
+        return [], "la IA no devolvió datos: " + str(contenido.get("error") or "sin detalle")
 
     datos = contenido.get("respuesta")
     if not isinstance(datos, dict):
-        return None, "el archivo no tiene respuesta"
+        return [], "el archivo no tiene respuesta"
+
+    enviadas = [int(numero) for numero in contenido["paginas"]]
+    documentos, _, _ = separar_respuesta(datos, enviadas)
+
+    if len(documentos) == 0:
+        return [], "excluida"
 
     auditoria = {
         "_archivo_hash_sha256": contenido.get("huella_pdf", ""),
         "_modelo": contenido.get("modelo", ""),
     }
 
-    # crear_registro limpia y valida cada campo, y marca la pagina para revisar si falta algo
-    registro = crear_registro(contenido["archivo_origen"], int(contenido["pagina"]), datos, None, auditoria)
+    registros = []
+    for primera, paginas, campos in documentos:
+        # crear_registro limpia y valida cada campo, y marca el documento para revisar si falta algo
+        registro = crear_registro(contenido["archivo_origen"], primera, campos, None, auditoria)
 
-    # en la columna JsonCrudo queda la respuesta de la ia y sus metricas
-    registro.JsonCrudo["respuesta"] = datos
-    registro.JsonCrudo["metricas"] = contenido.get("metricas")
-    registro.JsonCrudo["archivo_respuesta"] = ruta.name
+        # en la columna JsonCrudo quedan las paginas, la respuesta de la ia y sus metricas
+        registro.JsonCrudo["paginas"] = paginas
+        registro.JsonCrudo["respuesta"] = datos
+        registro.JsonCrudo["metricas"] = contenido.get("metricas")
+        registro.JsonCrudo["archivo_respuesta"] = ruta.name
+        registros.append(registro)
 
-    return registro, None
+    return registros, None
 
 
 def cargar(configuracion, carpeta, prueba):
@@ -50,8 +59,9 @@ def cargar(configuracion, carpeta, prueba):
         print(f"ERROR: no existe la carpeta de respuestas {carpeta}", file=sys.stderr)
         return 1
 
-    archivos = sorted(carpeta.glob("*.json"))
-    print(f"Carpeta de respuestas: {carpeta}")
+    # solo los json que estan dentro de una carpeta de respuestas, asi no se toman otros json de la salida
+    archivos = sorted(r for r in carpeta.rglob("*.json") if r.parent.name == configuracion.carpeta_respuestas)
+    print(f"Carpeta de salida: {carpeta}")
     print(f"Archivos encontrados: {len(archivos)}")
 
     insertadas = 0
@@ -73,40 +83,48 @@ def cargar(configuracion, carpeta, prueba):
         print(f"SQL Server conectado: {configuracion.sql_servidor}/{configuracion.sql_base_datos}\n")
 
         for ruta in archivos:
+            # ruta desde la carpeta de salida, los nombres de archivo se repiten entre carpetas
+            nombre = str(ruta.relative_to(carpeta))
+
             try:
-                registro, motivo = leer_respuesta(ruta)
+                registros, motivo = leer_respuesta(ruta)
             except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError) as error:
                 ilegibles = ilegibles + 1
-                print(f"  {ruta.name}: no se pudo leer ({error})")
+                print(f"  {nombre}: no se pudo leer ({error})")
                 continue
 
-            if registro is None:
+            if len(registros) == 0:
                 if motivo == "excluida":
                     excluidas = excluidas + 1
                 else:
                     sin_datos = sin_datos + 1
-                    print(f"  {ruta.name}: no se carga, {motivo}")
+                    print(f"  {nombre}: no se carga, {motivo}")
                 continue
 
-            # la pagina ya esta en la tabla, no se toca
-            if repositorio.existe(registro.ArchivoOrigen, registro.NumPagina, ""):
-                existentes = existentes + 1
-                continue
+            # un registro por documento de pago, se identifica por su primera pagina
+            for registro in registros:
+                paginas = ", ".join(str(numero) for numero in registro.JsonCrudo["paginas"])
+                detalle = f"{nombre} páginas {paginas}"
 
-            estado = "REVISAR" if registro.Revisar else "OK"
+                # el documento ya esta en la tabla, no se toca
+                if repositorio.existe(registro.ArchivoOrigen, registro.NumPagina, ""):
+                    existentes = existentes + 1
+                    continue
 
-            if prueba:
-                insertadas = insertadas + 1
-                print(f"  Se insertaría: {ruta.name} ({estado})")
-                continue
+                estado = "REVISAR" if registro.Revisar else "OK"
 
-            try:
-                repositorio.guardar(registro)
-                insertadas = insertadas + 1
-                print(f"  Insertada: {ruta.name} ({estado})")
-            except Exception as error:
-                errores = errores + 1
-                print(f"  No se pudo insertar {ruta.name}: {error}")
+                if prueba:
+                    insertadas = insertadas + 1
+                    print(f"  Se insertaría: {detalle} ({estado})")
+                    continue
+
+                try:
+                    repositorio.guardar(registro)
+                    insertadas = insertadas + 1
+                    print(f"  Insertada: {detalle} ({estado})")
+                except Exception as error:
+                    errores = errores + 1
+                    print(f"  No se pudo insertar {detalle}: {error}")
 
     finally:
         repositorio.cerrar()
@@ -117,7 +135,7 @@ def cargar(configuracion, carpeta, prueba):
         print(f"\nInsertadas: {insertadas}")
 
     print(f"Ya estaban en SQL Server: {existentes}")
-    print(f"Excluidas por la IA (no se cargan): {excluidas}")
+    print(f"Respuestas sin documentos de pago (no se cargan): {excluidas}")
     print(f"Sin datos por error de la IA: {sin_datos}")
     print(f"Archivos ilegibles: {ilegibles}")
     print(f"Errores al insertar: {errores}")
@@ -135,8 +153,8 @@ def principal():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-    lector = argparse.ArgumentParser(description="Guarda en SQL Server las respuestas de la IA de la carpeta de respuestas.")
-    lector.add_argument("--carpeta", type=Path, help="carpeta de respuestas (si no se indica, carpeta_respuestas dentro de carpeta_salida de .env)")
+    lector = argparse.ArgumentParser(description="Guarda en SQL Server las respuestas de la IA de la carpeta de salida.")
+    lector.add_argument("--carpeta", type=Path, help="carpeta donde se buscan las respuestas, con sus subcarpetas (si no se indica, carpeta_salida de .env)")
     lector.add_argument("--prueba", action="store_true", help="muestra lo que se insertaría sin insertar nada")
     argumentos = lector.parse_args()
 
@@ -151,7 +169,7 @@ def principal():
 
         carpeta = argumentos.carpeta
         if carpeta is None:
-            carpeta = configuracion.salida / configuracion.carpeta_respuestas
+            carpeta = configuracion.salida
 
         carpeta = carpeta.expanduser().resolve()
         return cargar(configuracion, carpeta, argumentos.prueba)
