@@ -316,6 +316,8 @@ def ejecutar(configuracion, codigo_pedido="", rehacer=False, informar=print):
     fallidos_sql = 0
     if configuracion.usa_sql:
         fallidos_sql = guardar_en_sql(configuracion, raiz, informar)
+    else:
+        informar("AVISO: no se guardo nada en SQL Server porque destino=csv. Para cargar a la base ponga destino=ambos en .env.")
 
     if len(errores) > 0:
         ruta_errores = raiz / configuracion.archivo_facturas_errores
