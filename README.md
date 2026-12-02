@@ -234,3 +234,14 @@ python leer_facturas.py --resultados D:\ruta\resultados
 ```
 
 Salida: `extraccion.json` dentro de la carpeta de cada codigo, y `facturas_extraidas.csv` con todos los documentos en la carpeta de resultados. Los errores van a `errores_facturas.jsonl`. Las rutas, nombres y el modelo se cambian en `.env` (`carpeta_resultados`, `carpeta_facturas`, `ia_modelo`, `ia_paginas_por_envio`).
+
+### Todo con main.py
+
+Con `modo=facturas` en `.env` (el valor por defecto), `python main.py` hace todo: lee `carpeta_resultados`, envia las facturas de cada codigo a Claude y guarda segun `destino`:
+
+- `csv`: crea `facturas_extraidas.csv` en la carpeta de resultados.
+- `sql` o `ambos`: ademas inserta en SQL Server, en la tabla de `sql_tabla` (por ejemplo `dbo.nombre` o `test.dbo.nombre`). Solo agrega los documentos nuevos, uno que ya esta no se modifica ni se borra.
+
+`ArchivoOrigen` queda como la ruta del codigo (`2026-10/2026-10-09/TRE00726053903`) y `NumPagina` como la primera pagina del documento. La tabla debe tener las columnas de `crear_tabla.sql`.
+
+Con `modo=pdf` main.py procesa los PDF de `carpeta_pdf` como antes. Opciones: `--codigo`, `--rehacer`, `--destino`.

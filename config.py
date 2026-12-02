@@ -21,6 +21,9 @@ PROVEEDORES = {
 # donde se pueden guardar los resultados
 DESTINOS = ("csv", "sql", "ambos")
 
+# que hace main.py, facturas lee la carpeta resultados y pdf procesa los pdf de la carpeta pdfs
+MODOS = ("facturas", "pdf")
+
 
 class Configuracion:
     # guarda todos los valores leidos del .env en un solo objeto
@@ -37,6 +40,8 @@ class Configuracion:
         sql_base_datos="FacturasOCR",
         sql_usuario="",
         sql_clave="",
+        sql_tabla="dbo.SeguimientoOCR",
+        modo="facturas",
         entrada=None,
         salida=None,
         dpi=300,
@@ -78,6 +83,8 @@ class Configuracion:
         self.sql_base_datos = sql_base_datos
         self.sql_usuario = sql_usuario
         self.sql_clave = sql_clave
+        self.sql_tabla = sql_tabla
+        self.modo = modo
 
         # carpetas
         self.entrada = entrada
@@ -299,6 +306,11 @@ def cargar():
             )
         nombres_vistos.append(nombre_archivo.lower())
 
+    # modo de main.py
+    modo = leer_texto("modo", "facturas").lower()
+    if modo not in MODOS:
+        raise ValueError(f"modo debe ser uno de: {', '.join(MODOS)}.")
+
     # prompt
     instrucciones, solicitud = prompt.cargar()
 
@@ -319,6 +331,8 @@ def cargar():
         sql_base_datos=leer_texto("sql_base_datos", "FacturasOCR"),
         sql_usuario=leer_texto("sql_usuario"),
         sql_clave=sql_clave,
+        sql_tabla=leer_texto("sql_tabla", "dbo.SeguimientoOCR"),
+        modo=modo,
         entrada=leer_ruta("carpeta_pdf", "pdfs"),
         salida=leer_ruta("carpeta_salida", "salida"),
         dpi=leer_entero("imagen_dpi", 200, 72, 450),

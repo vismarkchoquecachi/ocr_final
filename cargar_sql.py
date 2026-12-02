@@ -76,6 +76,7 @@ def cargar(configuracion, carpeta, prueba):
         configuracion.sql_base_datos,
         configuracion.sql_usuario,
         configuracion.sql_clave,
+        configuracion.sql_tabla,
     )
     repositorio.conectar()
 

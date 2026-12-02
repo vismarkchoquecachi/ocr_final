@@ -11,6 +11,7 @@ from pathlib import Path
 
 try:
     import config
+    import leer_facturas
     from archivo_csv import comprobar_destino, exportar_csv, resolver_ruta
     from ia import ExtractorIA
     from procesamiento import RepositorioLocal, procesar
@@ -119,6 +120,7 @@ def ejecutar(configuracion, entrada, salida, omitir, informar=print):
             configuracion.sql_base_datos,
             configuracion.sql_usuario,
             configuracion.sql_clave,
+            configuracion.sql_tabla,
         )
         repositorio_sql.conectar()
         informar("SQL Server conectado.")
@@ -161,11 +163,25 @@ def ejecutar(configuracion, entrada, salida, omitir, informar=print):
                 resumen.errores = resumen.errores + 1
 
 
-def modo_consola(entrada, salida, destino, ruta_csv):
+def modo_facturas(configuracion, codigo, rehacer):
+    # lee las facturas de la carpeta resultados, las envia a la ia y las guarda en csv y sql server segun el destino
+    errores = leer_facturas.ejecutar(configuracion, codigo, rehacer)
+
+    if errores > 0:
+        return 1
+
+    return 0
+
+
+def modo_consola(entrada, salida, destino, ruta_csv, codigo="", rehacer=False):
     # ejecucion normal desde la terminal, devuelve 0 si todo salio bien y 1 si hubo errores
     try:
         configuracion = config.cargar()
         configuracion = elegir_destino(configuracion, destino, ruta_csv)
+
+        # en modo facturas se lee la carpeta resultados, en modo pdf se procesan los pdf
+        if configuracion.modo == "facturas":
+            return modo_facturas(configuracion, codigo, rehacer)
 
         configuracion.entrada.mkdir(parents=True, exist_ok=True)
 
@@ -420,6 +436,8 @@ def principal():
     lector.add_argument("--salida", type=Path, help="carpeta de resultados (imágenes, historial y registros)")
     lector.add_argument("--destino", choices=config.DESTINOS, help="dónde guardar: csv, sql o ambos (si no se indica, lo que diga .env)")
     lector.add_argument("--csv", type=Path, metavar="RUTA", help="archivo CSV donde guardar (si no se indica, csv_ruta de .env)")
+    lector.add_argument("--codigo", default="", help="solo modo facturas: procesa solo este codigo, por ejemplo TRE00726053903")
+    lector.add_argument("--rehacer", action="store_true", help="solo modo facturas: vuelve a enviar los codigos que ya tienen respuesta")
     argumentos = lector.parse_args()
 
     env_nuevo = preparar_entorno()
@@ -432,7 +450,9 @@ def principal():
         print("Complete allí la clave de la IA (anthropic_clave) y vuelva a ejecutar: python main.py")
         return 1
 
-    return modo_consola(argumentos.entrada, argumentos.salida, argumentos.destino, argumentos.csv)
+    return modo_consola(
+        argumentos.entrada, argumentos.salida, argumentos.destino, argumentos.csv, argumentos.codigo.strip(), argumentos.rehacer
+    )
 
 
 if __name__ == "__main__":

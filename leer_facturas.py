@@ -14,6 +14,7 @@ from pathlib import Path
 try:
     import config
     from ia import ErrorIA, ExtractorIA
+    from procesamiento import crear_registro, separar_respuesta
 except ModuleNotFoundError as error_importacion:
     sys.exit(
         f"Falta el paquete de Python '{error_importacion.name}'. Instale las dependencias con:\n"
@@ -177,6 +178,65 @@ def escribir_csv(configuracion, raiz):
     return ruta_csv, len(filas)
 
 
+def guardar_en_sql(configuracion, raiz, informar):
+    # inserta en sql server los documentos de todos los extraccion.json que todavia no estan en la tabla
+    # un documento ya existente no se toca, solo se agregan los nuevos
+    # ArchivoOrigen es la ruta del codigo, por ejemplo 2026-10/2026-10-09/TRE00726053903, y NumPagina la primera pagina del documento
+    from sql import RepositorioSql
+
+    informar("Conectando con SQL Server...")
+    repositorio = RepositorioSql(
+        configuracion.sql_servidor,
+        configuracion.sql_base_datos,
+        configuracion.sql_usuario,
+        configuracion.sql_clave,
+        configuracion.sql_tabla,
+    )
+    repositorio.conectar()
+
+    insertados = 0
+    existentes = 0
+    fallidos = 0
+
+    try:
+        informar(f"SQL Server conectado: {configuracion.sql_servidor}/{configuracion.sql_base_datos} tabla {configuracion.sql_tabla}")
+
+        for ruta_json in sorted(raiz.rglob(configuracion.archivo_facturas_json)):
+            try:
+                resultado = json.loads(ruta_json.read_text(encoding="utf-8"))
+                enviadas = [numero_de_pagina(Path(nombre), 0) for nombre in resultado["Imagenes"]]
+            except (OSError, ValueError, KeyError):
+                fallidos = fallidos + 1
+                informar(f"No se pudo leer {ruta_json}")
+                continue
+
+            origen = ruta_json.parent.relative_to(raiz).as_posix()
+            documentos, _, _ = separar_respuesta(resultado, enviadas)
+
+            for primera, paginas, campos in documentos:
+                auditoria = {"_modelo": resultado.get("Modelo", ""), "_codigo": resultado.get("Codigo", "")}
+                registro = crear_registro(origen, primera, campos, None, auditoria)
+                registro.JsonCrudo["paginas"] = paginas
+                registro.JsonCrudo["respuesta"] = campos
+
+                if repositorio.existe(registro.ArchivoOrigen, registro.NumPagina, ""):
+                    existentes = existentes + 1
+                    continue
+
+                try:
+                    repositorio.guardar(registro)
+                    insertados = insertados + 1
+                except Exception as error:
+                    fallidos = fallidos + 1
+                    informar(f"No se pudo insertar {origen} pagina {primera}: {error}")
+
+    finally:
+        repositorio.cerrar()
+
+    informar(f"SQL Server | Insertados: {insertados} | Ya estaban: {existentes} | Con error: {fallidos}")
+    return fallidos
+
+
 def ejecutar(configuracion, codigo_pedido="", rehacer=False, informar=print):
     # paso 1, revisar la configuracion y la carpeta
     config.validar(configuracion)
@@ -251,6 +311,11 @@ def ejecutar(configuracion, codigo_pedido="", rehacer=False, informar=print):
     ruta_csv, cantidad = escribir_csv(configuracion, raiz)
     informar(f"CSV: {ruta_csv} ({cantidad} documentos)")
 
+    # paso 6, si el destino incluye sql server se agregan los documentos nuevos a la tabla
+    fallidos_sql = 0
+    if configuracion.usa_sql:
+        fallidos_sql = guardar_en_sql(configuracion, raiz, informar)
+
     if len(errores) > 0:
         ruta_errores = raiz / configuracion.archivo_facturas_errores
         with ruta_errores.open("a", encoding="utf-8") as archivo:
@@ -262,7 +327,7 @@ def ejecutar(configuracion, codigo_pedido="", rehacer=False, informar=print):
         informar("Se detuvo por un error de clave o modelo, revise .env.")
 
     informar(f"Correctos: {correctos} | Con error: {len(errores)} | Omitidos: {omitidos}")
-    return len(errores)
+    return len(errores) + fallidos_sql
 
 
 def principal():
